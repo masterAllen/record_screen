@@ -1,0 +1,6 @@
+/.vendor/
+/recordings/
+/logs/
+__pycache__/
+*.pyc
+/.test-run-*/
