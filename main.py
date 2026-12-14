@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
+import threading
 import time
 import uuid
 
@@ -29,6 +30,86 @@ RESERVED_NAMES = {
     *("COM%d" % n for n in range(1, 10)),
     *("LPT%d" % n for n in range(1, 10)),
 }
+
+
+class Control:
+    """Thread-safe stop/pause signals and status snapshot shared with the tray."""
+
+    SLICE = 0.05
+
+    def __init__(self, started=None):
+        self.started = time.monotonic() if started is None else started
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._lock = threading.Lock()
+        self._snapshot = {
+            "state": "starting",
+            "total": 0,
+            "recording": 0,
+            "failed": 0,
+            "run": None,
+            "session": None,
+            "root": None,
+            "logs": None,
+            "error": None,
+        }
+
+    def request_stop(self):
+        self._stop.set()
+
+    def stop_requested(self):
+        return self._stop.is_set()
+
+    def request_pause(self):
+        self._pause.set()
+
+    def request_resume(self):
+        self._pause.clear()
+
+    def toggle_pause(self):
+        if self._pause.is_set():
+            self._pause.clear()
+            return False
+        self._pause.set()
+        return True
+
+    @property
+    def pause_requested(self):
+        return self._pause.is_set()
+
+    def interrupted(self):
+        return self._stop.is_set() or self._pause.is_set()
+
+    def wait(self, seconds):
+        """Sleep in slices; return True when stop or pause was requested."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self.interrupted():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self.SLICE, remaining))
+
+    def sleep(self, seconds):
+        """Sleep in slices; return True when stop was requested."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._stop.is_set():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self.SLICE, remaining))
+
+    def publish(self, **fields):
+        with self._lock:
+            self._snapshot.update(fields)
+            self._snapshot["updated"] = time.monotonic()
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._snapshot)
 
 
 @dataclass(frozen=True)
@@ -326,7 +407,7 @@ def source_args(sources, screen):
     return value() if callable(value) else value
 
 
-def spawn(ff, stream, mode, cfg, root, logs, run, sources):
+def spawn(ff, stream, mode, cfg, root, logs, run, sources, session=None):
     source = source_args(sources, stream.screen)
     stream.attempts += 1
     path = logs / f"{run}_{stream.screen.name}.log"
@@ -339,7 +420,7 @@ def spawn(ff, stream, mode, cfg, root, logs, run, sources):
         write_log(log, f"start mode={mode} attempt={stream.attempts}")
         try:
             process = sp.Popen(
-                command(ff, stream.screen, cfg, mode, run, source), cwd=root,
+                command(ff, stream.screen, cfg, mode, session or run, source), cwd=root,
                 stdin=sp.PIPE, stdout=sp.DEVNULL,
                 stderr=log if log is not None else sp.DEVNULL,
                 creationflags=sp.CREATE_NO_WINDOW)
@@ -401,12 +482,35 @@ def close_process(process, timeout=6, quiet=False, quit_first=True):
                 pass
 
 
-def stop(processes):
+def stop(processes, timeout=6):
     processes = [process for process in processes if process is not None]
     for process in processes:
         quit_process(process)
+    deadline = time.monotonic() + timeout
     for process in processes:
-        close_process(process, quit_first=False)
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except sp.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        except OSError:
+            pass
+    late = [process for process in processes if process.poll() is None]
+    for process in late:
+        try:
+            process.wait(timeout=1)
+        except (sp.TimeoutExpired, OSError):
+            pass
+    for process in processes:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except (OSError, ValueError):
+                pass
+    if any(process.poll() is None for process in late):
+        print("FFmpeg 停止超时，请检查最后一段。")
 
 
 def close_stream(stream):
@@ -419,18 +523,60 @@ def close_stream(stream):
     stream.retry_at = 0.0
 
 
-def launch_group(ff, streams, cfg, root, logs, run, sources=None):
+def stop_streams(streams):
+    stop([stream.process for stream in streams.values()
+          if stream.process is not None])
+    for stream in streams.values():
+        stream.process = None
+        stream.ps = None
+        stream.mode = None
+        stream.failures = 0
+        stream.retry_at = 0.0
+
+
+def status_counts(streams):
+    total = len(streams)
+    recording = 0
+    failed = 0
+    for stream in streams.values():
+        process = stream.process
+        if process is not None and process.poll() is None:
+            recording += 1
+        elif stream.failures > 0:
+            failed += 1
+    return total, recording, failed
+
+
+def publish_status(control, streams, state, **fields):
+    total, recording, failed = status_counts(streams)
+    control.publish(state=state, total=total, recording=recording,
+                    failed=failed, **fields)
+
+
+def launch_group(ff, streams, cfg, root, logs, run, sources=None,
+                 control=None, session=None):
     pending = [stream for stream in streams if stream.process is None]
     if not pending:
         return 0
     orders = {stream: mode_order(cfg, stream.mode) for stream in pending}
     for index in range(max(len(order) for order in orders.values())):
+        if control is not None and control.interrupted():
+            return sum(stream.process is not None for stream in streams)
         group = [stream for stream in pending if index < len(orders[stream])]
         if not group:
             continue
         for stream in group:
-            spawn(ff, stream, orders[stream][index], cfg, root, logs, run, sources)
-        time.sleep(max(0.0, START_SETTLE))
+            if control is not None and control.interrupted():
+                return sum(stream.process is not None for stream in streams)
+            spawn(ff, stream, orders[stream][index], cfg, root, logs, run,
+                  sources, session)
+        if control is not None:
+            interrupted = control.wait(START_SETTLE)
+        else:
+            time.sleep(max(0.0, START_SETTLE))
+            interrupted = False
+        if interrupted:
+            return sum(stream.process is not None for stream in streams)
         for stream in group:
             process = stream.process
             mode = orders[stream][index]
@@ -453,6 +599,8 @@ def launch_group(ff, streams, cfg, root, logs, run, sources=None):
                 announce(f"{stream.screen.name} {mode} 启动失败（{reason}），"
                          f"详见 logs/{run}_{stream.screen.name}.log")
         pending = [stream for stream in pending if stream.process is None]
+    if control is not None and control.interrupted():
+        return sum(stream.process is not None for stream in streams)
     for stream in pending:
         stream.failures += 1
         delay = retry_delay(stream.failures)
@@ -462,8 +610,10 @@ def launch_group(ff, streams, cfg, root, logs, run, sources=None):
     return sum(stream.process is not None for stream in streams)
 
 
-def start(ff, streams, cfg, root, logs, run, sources=None):
-    return launch_group(ff, streams, cfg, root, logs, run, sources)
+def start(ff, streams, cfg, root, logs, run, sources=None,
+          control=None, session=None):
+    return launch_group(ff, streams, cfg, root, logs, run, sources,
+                        control, session)
 
 
 def snapshot_key(screens):
@@ -487,7 +637,8 @@ def valid_snapshot(value):
     return screens
 
 
-def update_streams(streams, screens, ff, cfg, root, logs, run, sources, now):
+def update_streams(streams, screens, ff, cfg, root, logs, run, sources, now,
+                   control=None, session=None):
     desired = {screen.name: screen for screen in screens}
     for key in [key for key in streams if key not in desired]:
         stream = streams[key]
@@ -522,7 +673,8 @@ def update_streams(streams, screens, ff, cfg, root, logs, run, sources, now):
             stream.screen = screen
     if pending:
         prepare(root, [stream.screen for stream in pending], now)
-        start(ff, pending, cfg, root, logs, run, sources)
+        start(ff, pending, cfg, root, logs, run, sources,
+              control=control, session=session)
     return pending
 
 
@@ -566,12 +718,15 @@ def usage(streams, self_process):
     return cpu / (psutil.cpu_count() or 1), mem / 1048576
 
 
-def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None):
+def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
+           control=None):
     root, logs = base / "recordings", base / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     root.mkdir(parents=True, exist_ok=True)
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     run = uuid.uuid4().hex[:10]
+    session = run
+    resumes = 0
     streams = {}
     for screen in screens:
         streams.setdefault(screen.name, Stream(screen))
@@ -580,16 +735,68 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None)
     print(f"目录 {root}  本次编号 {run}  按 Ctrl+C 停止", flush=True)
     self_process = psutil.Process()
     self_process.cpu_percent()
+    control = control or Control()
+    control.publish(state="starting", total=len(streams), recording=0, failed=0,
+                    run=run, session=session, root=str(root), logs=str(logs),
+                    error=None)
     active_key = snapshot_key(stream.screen for stream in streams.values())
     candidate_key = None
     candidate_count = 0
     problem = None
+    fatal = None
     try:
-        start(ff, list(streams.values()), cfg, root, logs, run, sources)
+        start(ff, list(streams.values()), cfg, root, logs, run, sources,
+              control=control, session=session)
+        publish_status(control, streams,
+                       "waiting" if not streams else "recording")
         begin = time.monotonic()
         next_detect = begin + DETECT_INTERVAL
         report = begin + 3
-        while True:
+        while not control.stop_requested():
+            if control.pause_requested:
+                control.publish(state="pausing")
+                announce("正在暂停录制")
+                stop_streams(streams)
+                publish_status(control, streams, "paused")
+                announce("录制已暂停")
+                while control.pause_requested and not control.stop_requested():
+                    control.sleep(0.2)
+                if control.stop_requested():
+                    break
+                resumes += 1
+                session = f"{run}-r{resumes}"
+                previous = [stream.screen for stream in streams.values()]
+                if screen_provider is None:
+                    latest = previous
+                else:
+                    try:
+                        sample = screen_provider()
+                    except Exception as exc:
+                        announce(f"恢复时显示器检测失败: {type(exc).__name__}: {exc}")
+                        sample = None
+                    latest = valid_snapshot(sample)
+                    if latest is None:
+                        latest = previous
+                streams = {screen.name: Stream(screen) for screen in latest}
+                now = datetime.now()
+                prepare(root, latest, now)
+                active_key = snapshot_key(latest)
+                candidate_key = None
+                candidate_count = 0
+                problem = None
+                control.publish(state="starting", total=len(streams),
+                                recording=0, failed=0, run=run,
+                                session=session, root=str(root),
+                                logs=str(logs), error=None)
+                announce("正在恢复录制")
+                if streams:
+                    start(ff, list(streams.values()), cfg, root, logs, run,
+                          sources, control=control, session=session)
+                publish_status(control, streams,
+                               "waiting" if not streams else "recording")
+                next_detect = time.monotonic() + DETECT_INTERVAL
+                report = time.monotonic() + 3
+                continue
             current = time.monotonic()
             for stream in list(streams.values()):
                 process = stream.process
@@ -608,6 +815,10 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None)
                                  f"unexpected exit mode={mode} code={code}")
                     announce(f"{stream.screen.name} 录制中断"
                              f"（{mode}，退出码 {code}），{delay:.1f} 秒后重试")
+            publish_status(control, streams,
+                           "waiting" if not streams else "recording")
+            if control.interrupted():
+                continue
             current = time.monotonic()
             if screen_provider is not None and current >= next_detect:
                 next_detect = current + DETECT_INTERVAL
@@ -633,7 +844,8 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None)
                     by_name = {screen.name: screen for screen in fresh}
                     for stream in streams.values():
                         latest = by_name.get(stream.screen.name)
-                        if latest is not None and stream.screen.layout() == latest.layout():
+                        if (latest is not None
+                                and stream.screen.layout() == latest.layout()):
                             stream.screen = latest
                     key = snapshot_key(fresh)
                     if key == active_key:
@@ -646,15 +858,23 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None)
                         candidate_count = 1
                     if candidate_count >= DETECT_CONFIRM:
                         update_streams(streams, fresh, ff, cfg, root, logs,
-                                       run, sources, now)
+                                       run, sources, now, control=control,
+                                       session=session)
                         active_key = key
                         candidate_key = None
                         candidate_count = 0
+                publish_status(control, streams,
+                               "waiting" if not streams else "recording")
+            if control.interrupted():
+                continue
             current = time.monotonic()
             due = [stream for stream in streams.values()
                    if stream.process is None and current >= stream.retry_at]
             if due:
-                start(ff, due, cfg, root, logs, run, sources)
+                start(ff, due, cfg, root, logs, run, sources,
+                      control=control, session=session)
+                publish_status(control, streams,
+                               "waiting" if not streams else "recording")
             if datetime.now().date() != now.date():
                 now = datetime.now()
                 prepare(root, [stream.screen for stream in streams.values()], now)
@@ -670,14 +890,25 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None)
             delay = 0.2
             if screen_provider is not None:
                 delay = min(delay, max(0.01, DETECT_INTERVAL))
-            time.sleep(delay)
+            if control.wait(delay):
+                continue
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        fatal = f"{type(exc).__name__}: {exc}"
+        control.publish(state="error", error=fatal)
+        raise
     finally:
         stop([stream.process for stream in streams.values()
               if stream.process is not None])
-        files = list(root.glob(f"*/*/*_{run}.mkv"))
-        print(f"已停止，{len(files)} 段，共 {sum(f.stat().st_size for f in files)/1e6:.2f} MB")
+        for stream in streams.values():
+            stream.process = None
+            stream.ps = None
+        control.publish(state="error" if fatal else "stopped",
+                        recording=0, failed=0)
+        files = list(root.glob(f"*/*/*_{run}*.mkv"))
+        print(f"已停止，{len(files)} 段，共 "
+              f"{sum(f.stat().st_size for f in files)/1e6:.2f} MB")
     return run
 
 
