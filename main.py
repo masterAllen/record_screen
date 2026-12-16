@@ -24,6 +24,16 @@ RETRY_MIN = 3.0
 RETRY_MAX = 15.0
 DETECT_INTERVAL = 2.0
 DETECT_CONFIRM = 2
+EXPIRED_DAYS = 7
+EXPIRED_CHECK_INTERVAL = 5.0
+REMINDER_INTERVAL = 3600.0
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".mov", ".avi", ".webm"}
+MB_OK = 0x00000000
+MB_ICONWARNING = 0x00000030
+MB_SETFOREGROUND = 0x00010000
+MB_TOPMOST = 0x00040000
+_POPUP_LOCK = threading.Lock()
+_POPUP_OPEN = False
 EDD_GET_DEVICE_INTERFACE_NAME = 0x1
 RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
@@ -47,6 +57,7 @@ class Control:
             "total": 0,
             "recording": 0,
             "failed": 0,
+            "expired": 0,
             "run": None,
             "session": None,
             "root": None,
@@ -359,6 +370,91 @@ def prepare(root, screens, now):
     for day in (now, now + timedelta(days=1)):
         for screen in screens:
             (root / day.strftime("%Y-%m-%d") / screen.name).mkdir(parents=True, exist_ok=True)
+
+
+def parse_day_dir(name):
+    if len(name) != 10:
+        return None
+    try:
+        return datetime.strptime(name, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def expired_videos(root, today=None, days=EXPIRED_DAYS):
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    cutoff = (datetime.now().date() if today is None else today) - timedelta(days=days)
+    found = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        day = parse_day_dir(entry.name)
+        if day is None or day > cutoff:
+            continue
+        try:
+            for path in entry.rglob("*"):
+                if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+                    found.append(path)
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def format_expired_message(files, root):
+    days = []
+    for path in files:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            continue
+        if rel.parts:
+            day = parse_day_dir(rel.parts[0])
+            if day is not None:
+                days.append(day)
+    oldest = min(days).strftime("%Y-%m-%d") if days else "未知"
+    return (f"检测到 {len(files)} 个七天前的录像文件（最早日期：{oldest}）。\n"
+            f"当前已禁止录屏，请先清理以下目录中的过期录像：\n{root}\n"
+            "清理完成后将自动恢复录屏。")
+
+
+def show_popup(title, message):
+    user = ct.WinDLL("user32", use_last_error=True)
+    user.MessageBoxW.argtypes = (wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT)
+    user.MessageBoxW.restype = ct.c_int
+    flags = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST
+    return user.MessageBoxW(None, message, title, flags)
+
+
+def show_popup_async(title, message):
+    global _POPUP_OPEN
+    with _POPUP_LOCK:
+        if _POPUP_OPEN:
+            return False
+        _POPUP_OPEN = True
+
+    def runner():
+        global _POPUP_OPEN
+        try:
+            show_popup(title, message)
+        except Exception as exc:
+            announce(f"弹窗提醒失败: {exc}")
+        finally:
+            with _POPUP_LOCK:
+                _POPUP_OPEN = False
+
+    threading.Thread(target=runner, name="expired-reminder",
+                     daemon=True).start()
+    return True
+
+
+def notify_expired(files, root):
+    return show_popup_async("全天录屏提醒", format_expired_message(files, root))
 
 
 def mode_order(cfg, last=None):
@@ -718,8 +814,20 @@ def usage(streams, self_process):
     return cpu / (psutil.cpu_count() or 1), mem / 1048576
 
 
+def _refresh_screens(screen_provider, previous, label):
+    if screen_provider is None:
+        return previous
+    try:
+        sample = screen_provider()
+    except Exception as exc:
+        announce(f"{label}时显示器检测失败: {type(exc).__name__}: {exc}")
+        return previous
+    latest = valid_snapshot(sample)
+    return previous if latest is None else latest
+
+
 def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
-           control=None):
+           control=None, notifier=None):
     root, logs = base / "recordings", base / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     root.mkdir(parents=True, exist_ok=True)
@@ -731,26 +839,39 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
     for screen in screens:
         streams.setdefault(screen.name, Stream(screen))
     now = datetime.now()
-    prepare(root, [stream.screen for stream in streams.values()], now)
     print(f"目录 {root}  本次编号 {run}  按 Ctrl+C 停止", flush=True)
     self_process = psutil.Process()
     self_process.cpu_percent()
     control = control or Control()
+    notify = notify_expired if notifier is None else notifier
     control.publish(state="starting", total=len(streams), recording=0, failed=0,
-                    run=run, session=session, root=str(root), logs=str(logs),
-                    error=None)
+                    expired=0, run=run, session=session, root=str(root),
+                    logs=str(logs), error=None)
     active_key = snapshot_key(stream.screen for stream in streams.values())
     candidate_key = None
     candidate_count = 0
     problem = None
     fatal = None
+    blocked = False
+    next_reminder = 0.0
     try:
-        start(ff, list(streams.values()), cfg, root, logs, run, sources,
-              control=control, session=session)
-        publish_status(control, streams,
-                       "waiting" if not streams else "recording")
+        expired = expired_videos(root, now.date())
+        if expired:
+            blocked = True
+            announce(f"检测到 {len(expired)} 个七天前的录像文件，已禁止录屏，请清理后自动恢复")
+            publish_status(control, streams, "blocked", expired=len(expired))
+            notify(expired, root)
+            next_reminder = time.monotonic() + REMINDER_INTERVAL
+        else:
+            prepare(root, [stream.screen for stream in streams.values()], now)
+            start(ff, list(streams.values()), cfg, root, logs, run, sources,
+                  control=control, session=session)
+            publish_status(control, streams,
+                           "waiting" if not streams else "recording",
+                           expired=0)
         begin = time.monotonic()
         next_detect = begin + DETECT_INTERVAL
+        next_expired_check = begin + EXPIRED_CHECK_INTERVAL
         report = begin + 3
         while not control.stop_requested():
             if control.pause_requested:
@@ -766,38 +887,90 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
                 resumes += 1
                 session = f"{run}-r{resumes}"
                 previous = [stream.screen for stream in streams.values()]
-                if screen_provider is None:
-                    latest = previous
-                else:
-                    try:
-                        sample = screen_provider()
-                    except Exception as exc:
-                        announce(f"恢复时显示器检测失败: {type(exc).__name__}: {exc}")
-                        sample = None
-                    latest = valid_snapshot(sample)
-                    if latest is None:
-                        latest = previous
+                latest = _refresh_screens(screen_provider, previous, "恢复")
                 streams = {screen.name: Stream(screen) for screen in latest}
                 now = datetime.now()
-                prepare(root, latest, now)
                 active_key = snapshot_key(latest)
                 candidate_key = None
                 candidate_count = 0
                 problem = None
-                control.publish(state="starting", total=len(streams),
-                                recording=0, failed=0, run=run,
-                                session=session, root=str(root),
-                                logs=str(logs), error=None)
-                announce("正在恢复录制")
-                if streams:
-                    start(ff, list(streams.values()), cfg, root, logs, run,
-                          sources, control=control, session=session)
-                publish_status(control, streams,
-                               "waiting" if not streams else "recording")
+                expired = expired_videos(root, now.date())
+                current = time.monotonic()
+                next_expired_check = current + EXPIRED_CHECK_INTERVAL
+                if expired:
+                    blocked = True
+                    announce(f"检测到 {len(expired)} 个七天前的录像文件，继续禁止录屏")
+                    publish_status(control, streams, "blocked",
+                                   expired=len(expired), run=run,
+                                   session=session, root=str(root),
+                                   logs=str(logs), error=None)
+                    if current >= next_reminder:
+                        notify(expired, root)
+                        next_reminder = current + REMINDER_INTERVAL
+                else:
+                    blocked = False
+                    next_reminder = 0.0
+                    prepare(root, latest, now)
+                    control.publish(state="starting", total=len(streams),
+                                    recording=0, failed=0, expired=0, run=run,
+                                    session=session, root=str(root),
+                                    logs=str(logs), error=None)
+                    announce("正在恢复录制")
+                    if streams:
+                        start(ff, list(streams.values()), cfg, root, logs, run,
+                              sources, control=control, session=session)
+                    publish_status(control, streams,
+                                   "waiting" if not streams else "recording",
+                                   expired=0)
                 next_detect = time.monotonic() + DETECT_INTERVAL
                 report = time.monotonic() + 3
                 continue
             current = time.monotonic()
+            now_check = datetime.now()
+            if current >= next_expired_check or now_check.date() != now.date():
+                next_expired_check = current + EXPIRED_CHECK_INTERVAL
+                expired = expired_videos(root, now_check.date())
+                if expired:
+                    if not blocked:
+                        blocked = True
+                        stop_streams(streams)
+                        announce(f"检测到 {len(expired)} 个七天前的录像文件，已停止并禁止录屏，请清理后自动恢复")
+                        publish_status(control, streams, "blocked",
+                                       expired=len(expired))
+                        notify(expired, root)
+                        next_reminder = current + REMINDER_INTERVAL
+                    else:
+                        publish_status(control, streams, "blocked",
+                                       expired=len(expired))
+                        if current >= next_reminder:
+                            announce(f"仍有 {len(expired)} 个七天前的录像文件未清理，继续禁止录屏")
+                            notify(expired, root)
+                            next_reminder = current + REMINDER_INTERVAL
+                elif blocked:
+                    blocked = False
+                    next_reminder = 0.0
+                    previous = [stream.screen for stream in streams.values()]
+                    latest = _refresh_screens(screen_provider, previous, "解禁")
+                    streams = {screen.name: Stream(screen) for screen in latest}
+                    active_key = snapshot_key(latest)
+                    candidate_key = None
+                    candidate_count = 0
+                    now = now_check
+                    prepare(root, latest, now)
+                    announce("七天前的录像已清理，恢复录屏")
+                    if streams:
+                        start(ff, list(streams.values()), cfg, root, logs, run,
+                              sources, control=control, session=session)
+                    publish_status(control, streams,
+                                   "waiting" if not streams else "recording",
+                                   expired=0)
+                    next_detect = time.monotonic() + DETECT_INTERVAL
+            if blocked:
+                if seconds and time.monotonic() - begin >= seconds:
+                    break
+                delay = min(0.2, max(0.01, EXPIRED_CHECK_INTERVAL))
+                control.wait(delay)
+                continue
             for stream in list(streams.values()):
                 process = stream.process
                 if process is None:
@@ -816,7 +989,8 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
                     announce(f"{stream.screen.name} 录制中断"
                              f"（{mode}，退出码 {code}），{delay:.1f} 秒后重试")
             publish_status(control, streams,
-                           "waiting" if not streams else "recording")
+                           "waiting" if not streams else "recording",
+                           expired=0)
             if control.interrupted():
                 continue
             current = time.monotonic()
@@ -864,7 +1038,8 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
                         candidate_key = None
                         candidate_count = 0
                 publish_status(control, streams,
-                               "waiting" if not streams else "recording")
+                               "waiting" if not streams else "recording",
+                               expired=0)
             if control.interrupted():
                 continue
             current = time.monotonic()
@@ -874,7 +1049,8 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
                 start(ff, due, cfg, root, logs, run, sources,
                       control=control, session=session)
                 publish_status(control, streams,
-                               "waiting" if not streams else "recording")
+                               "waiting" if not streams else "recording",
+                               expired=0)
             if datetime.now().date() != now.date():
                 now = datetime.now()
                 prepare(root, [stream.screen for stream in streams.values()], now)
@@ -887,7 +1063,7 @@ def record(screens, cfg, base, seconds=None, sources=None, screen_provider=None,
                 report = current + 30
             if seconds and current - begin >= seconds:
                 break
-            delay = 0.2
+            delay = min(0.2, max(0.01, EXPIRED_CHECK_INTERVAL))
             if screen_provider is not None:
                 delay = min(delay, max(0.01, DETECT_INTERVAL))
             if control.wait(delay):

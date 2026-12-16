@@ -68,6 +68,8 @@ class TrayStatusTests(unittest.TestCase):
              "gray", "正在暂停"),
             ({"state": "waiting", "total": 0, "recording": 0, "failed": 0},
              "gray", "等待显示器"),
+            ({"state": "blocked", "total": 2, "recording": 0, "failed": 0},
+             "red", "已禁止录屏（有7天前录像）"),
             ({"state": "error", "total": 0, "recording": 0, "failed": 0},
              "gray", "异常退出"),
         ]
@@ -86,6 +88,11 @@ class TrayStatusTests(unittest.TestCase):
         self.assertLessEqual(len(tooltip), 127)
         self.assertEqual(tray_app.format_uptime(90061), "1天 01:01:01")
         self.assertIn("未知", tray_app.format_tooltip(snapshot, 0, None))
+        blocked_tip = tray_app.format_tooltip(
+            {"state": "blocked", "total": 2, "recording": 0, "failed": 0},
+            3600, 10.0)
+        self.assertIn("已禁止录屏（有7天前录像）", blocked_tip)
+        self.assertLessEqual(len(blocked_tip), 127)
 
 
 class FakeIcon:

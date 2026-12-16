@@ -222,6 +222,8 @@ def tray_color(snapshot):
     total = _int(snapshot.get("total"))
     recording = _int(snapshot.get("recording"))
     failed = _int(snapshot.get("failed"))
+    if state == "blocked":
+        return "red"
     if state in ("paused", "pausing", "waiting", "stopped", "stopping", "error"):
         return "gray"
     if total <= 0:
@@ -239,6 +241,7 @@ def status_text(snapshot):
     recording = _int(snapshot.get("recording"))
     failed = _int(snapshot.get("failed"))
     labels = {
+        "blocked": "已禁止录屏（有7天前录像）",
         "paused": "已暂停",
         "pausing": "正在暂停",
         "waiting": "等待显示器",

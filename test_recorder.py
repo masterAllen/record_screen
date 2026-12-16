@@ -1,7 +1,8 @@
 import psutil
 import subprocess
+import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -461,6 +462,153 @@ class DynamicDisplayTests(unittest.TestCase):
                                     for item in geometry[first_new:]))
                 self.assertGreaterEqual(source_calls["n"], 4)
                 self.assertTrue(list(root.glob(f"recordings/*/A/*_{run}.mkv")))
+
+
+class ExpiredVideoPolicyTests(unittest.TestCase):
+    @staticmethod
+    def synthetic(color, width=160, height=120):
+        return ["-re", "-f", "lavfi", "-i",
+                f"color={color}:s={width}x{height}:r=5"]
+
+    def test_expired_videos_boundary_and_empty_dirs(self):
+        today = date(2026, 12, 16)
+        with TemporaryDirectory(dir=main.ROOT, prefix=".test-run-") as tmp:
+            root = Path(tmp) / "recordings"
+            old8 = root / "2026-12-08" / "A" / "old.mkv"
+            old7 = root / "2026-12-09" / "A" / "seven.mkv"
+            keep6 = root / "2026-12-10" / "A" / "six.mkv"
+            keep0 = root / "2026-12-16" / "A" / "today.mkv"
+            empty_dir = root / "2026-12-07" / "A"
+            non_video = root / "2026-12-07" / "A" / "notes.txt"
+            non_date = root / "misc" / "old.mkv"
+            for path in (old8, old7, keep6, keep0, non_video, non_date):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"data")
+            empty_dir.mkdir(parents=True, exist_ok=True)
+
+            found = main.expired_videos(root, today=today)
+            self.assertEqual(found, sorted([old8, old7]))
+
+            old8.unlink()
+            old7.unlink()
+            self.assertEqual(main.expired_videos(root, today=today), [])
+
+    def test_blocks_recording_at_startup_and_reminds_periodically(self):
+        cfg = dict(main.settings(), segment_seconds=2, fps=5, encoder="cpu")
+        screen = main.Screen("A", 0, 0, 160, 120)
+        sources = {"A": self.synthetic("red")}
+        alerts = []
+        seen_states = []
+
+        def notifier(files, root):
+            alerts.append((len(files), root))
+
+        with mock.patch.multiple(main, START_SETTLE=0.1,
+                                 EXPIRED_CHECK_INTERVAL=0.05,
+                                 REMINDER_INTERVAL=0.2):
+            with TemporaryDirectory(dir=main.ROOT, prefix=".test-run-") as tmp:
+                base = Path(tmp)
+                old_day = (datetime.now().date() - timedelta(days=7)).strftime("%Y-%m-%d")
+                old_file = base / "recordings" / old_day / "A" / "old.mkv"
+                old_file.parent.mkdir(parents=True, exist_ok=True)
+                old_file.write_bytes(b"old")
+                control = main.Control()
+                orig_publish = control.publish
+
+                def capture(**fields):
+                    if "state" in fields:
+                        seen_states.append(fields["state"])
+                    orig_publish(**fields)
+
+                control.publish = capture
+                run = main.record([screen], cfg, base, seconds=0.65,
+                                  sources=sources, control=control,
+                                  notifier=notifier)
+                self.assertEqual(list(base.glob(f"recordings/*/*/*_{run}*.mkv")), [])
+                self.assertIn("blocked", seen_states)
+                self.assertGreaterEqual(len(alerts), 2)
+                self.assertEqual(control.snapshot()["state"], "stopped")
+
+    def test_blocks_mid_run_and_auto_resumes_after_cleanup(self):
+        cfg = dict(main.settings(), segment_seconds=2, fps=5, encoder="cpu")
+        screen = main.Screen("A", 0, 0, 160, 120)
+        sources = {"A": self.synthetic("red")}
+        alerts = []
+
+        def notifier(files, root):
+            alerts.append(len(files))
+
+        def wait_state(control, target, timeout=8.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                snap = control.snapshot()
+                if snap["state"] == target:
+                    return snap
+                time.sleep(0.02)
+            raise AssertionError(f"timeout waiting for {target}: {control.snapshot()}")
+
+        with mock.patch.multiple(main, START_SETTLE=0.15,
+                                 EXPIRED_CHECK_INTERVAL=0.08,
+                                 REMINDER_INTERVAL=60.0):
+            with TemporaryDirectory(dir=main.ROOT, prefix=".test-run-") as tmp:
+                base = Path(tmp)
+                control = main.Control()
+                result = {}
+
+                def worker():
+                    result["run"] = main.record([screen], cfg, base, None,
+                                                sources, control=control,
+                                                notifier=notifier)
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                try:
+                    snap = wait_state(control, "recording")
+                    self.assertEqual(snap["recording"], 1)
+
+                    old_day = (datetime.now().date() - timedelta(days=8)).strftime("%Y-%m-%d")
+                    old_file = base / "recordings" / old_day / "A" / "expired.mkv"
+                    old_file.parent.mkdir(parents=True, exist_ok=True)
+                    old_file.write_bytes(b"expired")
+
+                    snap = wait_state(control, "blocked")
+                    self.assertEqual(snap["recording"], 0)
+                    self.assertEqual(snap["expired"], 1)
+                    self.assertEqual(len(alerts), 1)
+
+                    old_file.unlink()
+                    snap = wait_state(control, "recording")
+                    self.assertEqual(snap["recording"], 1)
+                    self.assertEqual(snap["expired"], 0)
+                finally:
+                    control.request_stop()
+                    thread.join(10)
+                self.assertFalse(thread.is_alive())
+                run = result["run"]
+                self.assertTrue(list(base.glob(f"recordings/*/A/*_{run}*.mkv")))
+
+    def test_show_popup_async_prevents_overlapping_popups(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def fake_popup(title, message):
+            calls.append((title, message))
+            entered.set()
+            release.wait(5)
+            return 1
+
+        with mock.patch.object(main, "show_popup", side_effect=fake_popup):
+            self.assertTrue(main.show_popup_async("t", "m1"))
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(main.show_popup_async("t", "m2"))
+            release.set()
+            deadline = time.monotonic() + 2
+            while main._POPUP_OPEN and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(main._POPUP_OPEN)
+            self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
